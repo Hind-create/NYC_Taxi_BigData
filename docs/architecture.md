@@ -8,15 +8,15 @@ Le projet comprend deux voies d'ingestion distinctes : une ingestion batch des f
 
 1. Le fichier `yellow_tripdata_2025-01.parquet` est téléchargé depuis NYC TLC.
 2. Le fichier est transféré vers le NameNode et chargé dans HDFS sous `/taxi/raw/`.
-3. Le job `scripts/batch_ingest.py` est soumis au cluster via `spark-submit --master spark://spark-master:7077`.
+3. Le job `batch/batch_ingest.py` est soumis au cluster via `spark-submit --master spark://spark-master:7077`.
 4. Spark lit le Parquet depuis HDFS, affiche le schéma, le nombre de lignes et un aperçu.
 
 ## 3. Voie streaming : Producer vers Kafka, Spark Structured Streaming et HDFS
 
-1. `producer/producer.py` lit le Parquet sur le poste hôte.
+1. `ingestion/producer.py` lit le Parquet sur le poste hôte.
 2. Le Producer publie des événements JSON dans le topic Kafka `taxi-trips`.
 3. Kafka est accessible depuis les conteneurs à `kafka:9092` et depuis Windows à `localhost:9094`.
-4. `scripts/stream_ingest.py` consomme le topic avec Spark Structured Streaming.
+4. `streaming/stream_ingest.py` consomme le topic avec Spark Structured Streaming.
 5. Les événements sont écrits au format Parquet dans `hdfs://namenode:9000/taxi/stream/raw`.
 6. Le checkpoint de reprise est conservé dans `hdfs://namenode:9000/taxi/stream/checkpoint`.
 
@@ -39,12 +39,11 @@ Le facteur de réplication HDFS est configuré à 2. Les DataNodes utilisent deu
 
 ## 6. Statut
 
-Les fichiers de configuration et les jobs fournis ici constituent la version à déployer et à tester. Ne considérer les voies batch et streaming comme validées qu'après les tests et captures décrits dans le README.
+Les fichiers de configuration et les jobs fournis constituent la version à déployer et à tester. Ne considérer une voie comme validée qu'après les tests et captures décrits dans le README.
 
-## 7. Éléments prévus pour les semaines suivantes
+## 7. Analyse descriptive et restitution
 
-PostgreSQL est envisagé pour les semaines 3 et 4 afin de stocker les résultats destinés à la restitution. Il n'est pas inclus dans le Compose du Livrable 1. Le développement et l'évaluation du modèle de régression constituent également une étape ultérieure, après validation du cas métier.
-
+`batch/descriptive_analysis.py` lit le Parquet brut `hdfs://namenode:9000/taxi/raw` (20 colonnes), documente la qualité des données, nettoie et écrit 24 tableaux dans `/taxi/results/descriptive/`. `batch/analytics_batch.py` contrôle l'archive Kafka `/taxi/stream/raw` et écrit dans `/taxi/results/indicators/`. `batch/load_to_postgres.py` charge ces tableaux dans PostgreSQL (service `postgres`, port hôte 5433) et le dashboard Streamlit les affiche. Le schéma `architecture.png` ne montre pas encore PostgreSQL ni le dashboard. Le modèle de régression constitue une étape ultérieure.
 
 ## 8. Contrat d'un événement
 
@@ -57,7 +56,7 @@ Les champs métier envoyés sont `VendorID`, `tpep_pickup_datetime`, `tpep_dropo
 
 ## 9. Reproductibilité du dataset et tests de connectivité
 
-Le fichier Parquet de janvier 2025 peut être téléchargé avec `scripts/download_dataset.py` depuis l'URL TLC :
+Le fichier Parquet de janvier 2025 peut être téléchargé avec `ingestion/download_dataset.py` depuis l'URL TLC :
 https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2025-01.parquet
 
-Le job `scripts/spark_kafka_test.py`, lancé par `spark-submit` sur `spark://spark-master:7077`, vérifie que le cluster Spark peut lire les messages du topic Kafka. Ce test est distinct du pipeline Structured Streaming qui écrit les événements en Parquet dans HDFS.
+Le job `streaming/spark_kafka_test.py`, lancé par `spark-submit` sur `spark://spark-master:7077`, vérifie que le cluster Spark peut lire les messages du topic Kafka. Ce test est distinct du pipeline Structured Streaming qui écrit les événements en Parquet dans HDFS.

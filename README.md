@@ -1,6 +1,6 @@
 # NYC Taxi – Big Data Pipeline
 
-**Dernière mise à jour : 06 novembre 2026**
+**Dernière mise à jour : 26 novembre 2026**
 
 ## 1. Présentation
 
@@ -30,7 +30,7 @@ https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2025-01.parquet
 Le fichier n'est pas versionné dans GitHub (taille importante). Depuis la racine du projet, le téléchargement reproductible se fait avec :
 
 ```bash
-python scripts/download_dataset.py
+python ingestion/download_dataset.py
 ```
 
 Le fichier est enregistré dans `data/yellow_tripdata_2025-01.parquet`. Le script ne le retélécharge pas s'il existe déjà.
@@ -39,13 +39,14 @@ Le fichier est enregistré dans `data/yellow_tripdata_2025-01.parquet`. Le scrip
 
 | Élément | Version / image |
 |---|---|
-| Apache Spark | 3.5.3, construit depuis l'archive officielle dans `config/spark/Dockerfile` |
+| Apache Spark | 3.5.3, construit depuis l'archive officielle dans `infra/spark/Dockerfile` |
 | Python dans l'image Spark | 3.11 (image de base `python:3.11-slim-bookworm`) |
 | Hadoop HDFS | Image BDE `2.0.0-hadoop3.2.1-java8` (Hadoop 3.2.1) |
 | Apache Kafka | `apache/kafka:3.9.1` |
-| Docker Engine | [À COMPLÉTER : résultat de `docker version`] |
+| Docker Engine | 29.1.3 (Docker Desktop 4.55.0) |
 | Docker Compose | [À COMPLÉTER : résultat de `docker compose version`] |
-| Python hôte (Producer) | [À COMPLÉTER : résultat de `python --version`] |
+| Python hôte (Producer, dashboard) | 3.13.5 |
+| PostgreSQL | `postgres:17` |
 
 Le client Hadoop embarqué dans la distribution Spark et le serveur HDFS sont des composants distincts ; la compatibilité doit être confirmée par les tests d'accès HDFS.
 
@@ -61,12 +62,14 @@ Le client Hadoop embarqué dans la distribution Spark et le serveur HDFS sont de
 | `spark-worker2` | Exécution Spark | `spark-worker2` |
 | `kafka` | Broker Kafka KRaft | `kafka` |
 | `kafka-init` | Création automatique de `taxi-trips` | `kafka-init` |
+| `postgres` | Base de restitution des tableaux Spark | `postgres` |
 
 - Spark : 1 Master et 2 Workers.
 - HDFS : 1 NameNode et 2 DataNodes.
 - Kafka : 1 broker, topic `taxi-trips`, 3 partitions.
+- Restitution : PostgreSQL 17 (port hôte 5433), alimenté par Spark via JDBC.
 - Réplication HDFS : facteur 2.
-- Persistance : volumes distincts `datanode1_data` et `datanode2_data`.
+- Persistance : volumes distincts `datanode1_data` et `datanode2_data` (noms Docker `config_datanode1_data` et `config_datanode2_data`).
 
 ### Interfaces web
 
@@ -74,12 +77,13 @@ Le client Hadoop embarqué dans la distribution Spark et le serveur HDFS sont de
 - Spark Worker 1 : http://localhost:8081
 - Spark Worker 2 : http://localhost:8082
 - HDFS NameNode : http://localhost:9870
+- Dashboard Streamlit : http://localhost:8501 (lancé sur l'hôte)
 
 ## 6. Flux d'ingestion
 
-### 6.1 Batch : Parquet → HDFS → Spark
+### 6.1 Voie froide : fichier brut et archive Kafka -> HDFS -> Spark
 
-Le fichier Parquet est chargé dans `/taxi/raw/` sur HDFS. Le job `scripts/batch_ingest.py`, soumis au cluster Spark, lit les données, affiche le schéma, compte les lignes et présente un aperçu.
+Deux jobs Spark complémentaires lisent l'historique dans HDFS. `batch/descriptive_analysis.py` analyse le fichier Parquet brut (20 colonnes, `/taxi/raw`) : qualité, nettoyage, indicateurs et statistiques descriptives. `batch/analytics_batch.py` contrôle l'archive produite par le streaming Kafka (`/taxi/stream/raw`, 12 colonnes par événement). `batch/batch_ingest.py` inspecte le schéma et le nombre de lignes de cette archive. Les résultats sont chargés dans PostgreSQL (`batch/load_to_postgres.py`) puis affichés par le dashboard.
 
 ### 6.2 Streaming : Producer → Kafka → Spark Structured Streaming → HDFS
 
@@ -108,216 +112,200 @@ Les valeurs absentes sont représentées par `null`. Les dates sont sérialisée
 
 ```text
 NYC_Taxi_BigData/
+├── docker-compose.yml        # cluster complet + PostgreSQL (docker compose up -d --build)
 ├── .env.example
 ├── .gitignore
+├── requirements.txt          # dépendances Python de l'hôte (producer, dashboard)
 ├── README.md
-├── config/
-│   ├── docker-compose.yml
-│   └── spark/
-│       └── Dockerfile
-├── data/
-│   └── .gitkeep
-├── producer/
-│   └── producer.py
-├── scripts/
-│   ├── batch_ingest.py
-│   ├── stream_ingest.py
-│   ├── spark_kafka_test.py
-│   ├── download_dataset.py
+├── infra/
+│   ├── spark/Dockerfile      # image Spark 3.5.3 + Python 3.11
 │   └── hdfs_test.txt
-├── docs/
-│   ├── architecture.png
-│   ├── architecture.md
-│   └── captures/
-└── requirements.txt
+├── ingestion/                # Producer Kafka, téléchargement des données
+│   ├── producer.py
+│   └── download_dataset.py   # Parquet TLC + table des zones
+├── batch/                    # voie froide : HDFS + Spark
+│   ├── common.py             # chemins HDFS, règles de nettoyage et de qualité
+│   ├── batch_ingest.py       # inspection de l'archive HDFS
+│   ├── descriptive_analysis.py   # ANALYSE DESCRIPTIVE COMPLÈTE (API DataFrame + Spark SQL)
+│   ├── analytics_batch.py        # indicateurs sur l'archive Kafka -> HDFS
+│   └── load_to_postgres.py       # restitution : tableaux Spark -> PostgreSQL (JDBC)
+├── streaming/                # voie chaude : Kafka -> Spark Structured Streaming
+│   ├── stream_ingest.py      # archive Kafka -> HDFS (Parquet + checkpoint)
+│   └── spark_kafka_test.py
+├── dashboard/                # interface d'affichage Streamlit
+│   ├── app.py
+│   └── export_spark_results.ps1
+├── data/                     # données non versionnées
+└── docs/                     # architecture, indicateurs, démonstration, captures
 ```
 
-## 9. Installation
+Dans les conteneurs Spark, `batch/` et `streaming/` sont montés dans `/opt/app/batch` et `/opt/app/streaming`. Le dossier `dashboard/results/` de l'hôte est monté dans le NameNode sous `/dashboard/results` pour exporter les résultats.
+
+## 9. Installation et démarrage
 
 Depuis la racine du dépôt :
 
 ```bash
-# Windows (invite de commandes)
-copy .env.example .env
-
-# Linux / macOS
-cp .env.example .env
+# Windows (invite de commandes)        # Linux / macOS
+copy .env.example .env                  cp .env.example .env
 ```
-
-Télécharger le dataset avec `python scripts/download_dataset.py`.
-
-Vérifier la configuration :
-
-```bash
-docker compose --env-file .env -f config/docker-compose.yml config
-```
-
-Construire l'image Spark avec Python et démarrer les services :
-
-```bash
-docker compose --env-file .env -f config/docker-compose.yml up -d --build
-```
-
-Vérifier les conteneurs :
-
-```bash
-docker compose --env-file .env -f config/docker-compose.yml ps
-```
-
-Installer les dépendances du Producer (Windows, Linux ou macOS) :
 
 ```bash
 python -m pip install -r requirements.txt
+python ingestion/download_dataset.py
+docker compose config --quiet
+docker compose up -d --build
+docker compose ps
 ```
 
-## 10. Chargement batch du Parquet dans HDFS
-
-Créer le répertoire HDFS :
+`download_dataset.py` télécharge le Parquet TLC de janvier 2025 et la table des zones (`data/taxi_zone_lookup.csv`). Le premier `--build` télécharge Spark (environ 400 Mo) : prévoir quelques minutes. Si un ancien cluster tourne encore (mêmes noms de conteneurs), l'arrêter **sans supprimer les volumes** :
 
 ```bash
-docker exec hdfs-namenode hdfs dfs -mkdir -p /taxi/raw
+docker stop spark-master spark-worker1 spark-worker2 hdfs-namenode hdfs-datanode1 hdfs-datanode2 kafka
+docker rm spark-master spark-worker1 spark-worker2 hdfs-namenode hdfs-datanode1 hdfs-datanode2 kafka
 ```
 
-Copier le fichier depuis Windows dans le conteneur NameNode :
+N'utiliser ni `docker compose down -v` ni `docker volume prune` : ils suppriment les données HDFS et Kafka.
+
+Vérifications : Spark Master http://localhost:8080 (2 workers ALIVE), NameNode http://localhost:9870 (2 DataNodes), PostgreSQL sur `localhost:5433`, et :
 
 ```bash
+docker exec hdfs-namenode hdfs dfsadmin -report
+```
+
+## 10. Chargement du fichier brut et de la table des zones dans HDFS
+
+```bash
+docker exec hdfs-namenode hdfs dfs -mkdir -p /taxi/raw /taxi/ref
 docker cp data/yellow_tripdata_2025-01.parquet hdfs-namenode:/tmp/yellow_tripdata_2025-01.parquet
-```
-
-Charger le fichier dans HDFS :
-
-```bash
+docker cp data/taxi_zone_lookup.csv hdfs-namenode:/tmp/taxi_zone_lookup.csv
 docker exec hdfs-namenode hdfs dfs -put -f /tmp/yellow_tripdata_2025-01.parquet /taxi/raw/
+docker exec hdfs-namenode hdfs dfs -put -f /tmp/taxi_zone_lookup.csv /taxi/ref/
+docker exec hdfs-namenode hdfs dfs -ls -R /taxi
+docker exec hdfs-namenode hdfs fsck /taxi/raw -files -blocks
 ```
 
-Vérifier :
+`fsck` doit indiquer `Status: HEALTHY` et `replication=2`.
+
+## 11. Analyse descriptive complète (Spark SQL et API DataFrame)
+
+Le job `batch/descriptive_analysis.py` lit le fichier brut (20 colonnes) dans `/taxi/raw` sur le cluster :
 
 ```bash
-docker exec hdfs-namenode hdfs dfs -ls /taxi/raw
+docker exec spark-master /opt/spark/bin/spark-submit --master spark://spark-master:7077 --conf spark.hadoop.dfs.replication=2 --conf spark.driver.host=spark-master --conf spark.driver.bindAddress=0.0.0.0 --conf spark.executor.memory=1g --conf spark.cores.max=4 /opt/app/batch/descriptive_analysis.py
 ```
 
-Soumettre le job batch au cluster Spark :
+Il combine l'API DataFrame de PySpark (schéma, valeurs manquantes, statistiques, colonnes dérivées, libellés, corrélations) et Spark SQL (règles de qualité, nettoyage, indicateurs, jointures avec les zones). Les 24 tableaux sont affichés dans les logs et écrits en Parquet dans `/taxi/results/descriptive/`. Chaque tableau est décrit dans `docs/INDICATEURS.md`.
+
+Règles de nettoyage (chaque ligne est écartée par la première règle qu'elle viole, les comptes sont donc exclusifs et leur somme est égale au nombre de lignes supprimées) : R1 prise en charge hors de janvier 2025, R2 `fare_amount` hors de ]0 ; 500[, R3 zone hors de 1 à 265, R4 distance nulle ou négative, R5 durée nulle, négative ou supérieure à 24 h. Les courses sans nombre de passagers sont conservées (valeur -1 dans la distribution). Les anomalies sont aussi comptées séparément, règle par règle, dans `data_quality_rules`.
+
+Sans la table des zones dans HDFS, le job fonctionne mais n'affiche que les identifiants de zones.
+
+## 12. Constitution de l'historique : Kafka -> Spark Structured Streaming -> HDFS
+
+Cette voie démontre l'architecture temps réel de la fiche : Kafka est la source du streaming Spark. Pour obtenir des comptes vérifiables (Kafka = HDFS = fichier source), repartir d'un topic et d'une archive vides.
+
+**1. Réinitialiser (si un ancien essai existe).** Arrêter d'abord tout job streaming (Ctrl+C), puis :
 
 ```bash
-docker exec spark-master /opt/spark/bin/spark-submit --master spark://spark-master:7077 --conf spark.hadoop.dfs.replication=2 --conf spark.driver.host=spark-master --conf spark.driver.bindAddress=0.0.0.0 /opt/app/scripts/batch_ingest.py
+docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --delete --topic taxi-trips
+docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --topic taxi-trips --partitions 3 --replication-factor 1
+docker exec hdfs-namenode hdfs dfs -rm -r -f /taxi/stream
 ```
 
-## 11. Ingestion streaming Kafka → Spark → HDFS
-
-Le topic `taxi-trips` à 3 partitions est créé automatiquement par `kafka-init`.
-
-Dans un premier terminal, démarrer Spark Structured Streaming :
+**2. Terminal A : démarrer l'archivage (laisser tourner).** Le paramètre final est le nombre maximal de messages par micro-lot de 10 s (100000 pour charger l'historique rapidement ; 5000 par défaut) :
 
 ```bash
-docker exec spark-master /opt/spark/bin/spark-submit --master spark://spark-master:7077 --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.3 --conf spark.jars.ivy=/tmp/.ivy --conf spark.hadoop.dfs.replication=2 --conf spark.driver.host=spark-master --conf spark.driver.bindAddress=0.0.0.0 --conf spark.executor.cores=1 --conf spark.cores.max=2 /opt/app/scripts/stream_ingest.py
+docker exec spark-master /opt/spark/bin/spark-submit --master spark://spark-master:7077 --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.3 --conf spark.jars.ivy=/tmp/.ivy --conf spark.hadoop.dfs.replication=2 --conf spark.driver.host=spark-master --conf spark.driver.bindAddress=0.0.0.0 --conf spark.executor.cores=1 --conf spark.cores.max=2 /opt/app/streaming/stream_ingest.py 100000
 ```
 
-Laisser ce terminal actif. Dans un deuxième terminal Windows, lancer le Producer :
+**3. Terminal B : publier tout le mois dans Kafka** (le Producer lit `data/yellow_tripdata_2025-01.parquet` sur le poste hôte) :
 
 ```bash
-python producer/producer.py
+python ingestion/producer.py --all
 ```
 
-Par défaut, le Producer publie 1 000 courses triées par `tpep_pickup_datetime`. Il ajoute `event_id`, `event_timestamp` et `source_row_number`. Les valeurs manquantes sont envoyées en JSON `null` et les dates sont sérialisées au format ISO 8601.
+Le Producer affiche « Publication terminée : N événements envoyés ». Ne présenter l'ingestion comme complète qu'après ce message.
 
-Paramètres disponibles :
+**4. Vérifier les comptes.** La somme des offsets des 3 partitions doit être égale à N :
 
 ```bash
-# 1 000 événements (comportement par défaut)
-python producer/producer.py
-
-# Publier 5 000 événements
-python producer/producer.py --limit 5000
-
-# Rejouer toutes les lignes valides du fichier, dans l'ordre chronologique
-python producer/producer.py --all
-
-# Envoyer 100 événements avec 0,2 seconde entre chaque message
-python producer/producer.py --limit 100 --delay-seconds 0.2
-
-# Utiliser un autre fichier source
-python producer/producer.py --data data/yellow_tripdata_2025-01.parquet
+docker exec kafka /opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server kafka:9092 --topic taxi-trips
+docker exec hdfs-namenode hdfs dfs -du -s -h /taxi/stream/raw
+docker exec hdfs-namenode hdfs fsck /taxi/stream/raw
 ```
 
-`--all` ignore `--limit`. Le délai est exprimé en secondes. Un délai nul publie les messages aussi vite que possible.
-
-## 12. Commandes de vérification
-
-### Services Docker
+Quand le Producer a terminé et que la taille de `/taxi/stream/raw` cesse de croître, arrêter le Terminal A (Ctrl+C), puis lancer le contrôle de l'archive :
 
 ```bash
-docker compose --env-file .env -f config/docker-compose.yml ps -a
+docker exec spark-master /opt/spark/bin/spark-submit --master spark://spark-master:7077 --conf spark.hadoop.dfs.replication=2 --conf spark.driver.host=spark-master --conf spark.driver.bindAddress=0.0.0.0 --conf spark.executor.memory=1g --conf spark.cores.max=4 /opt/app/batch/analytics_batch.py
 ```
 
-### Topic Kafka
+Sa première ligne affiche « Lignes archivées » : ce nombre doit être égal à N. S'il est inférieur, relancer la commande du Terminal A (le checkpoint reprend là où le job s'est arrêté). Les tableaux sont écrits dans `/taxi/results/indicators/`. Ne pas lancer deux jobs Spark en même temps : les 4 cœurs du cluster seraient occupés.
+
+Test de connectivité Spark-Kafka (optionnel) :
 
 ```bash
+docker exec spark-master /opt/spark/bin/spark-submit --master spark://spark-master:7077 --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.3 --conf spark.jars.ivy=/tmp/.ivy /opt/app/streaming/spark_kafka_test.py
+```
+
+Paramètres du Producer : `--limit N` (défaut 1000), `--all` (tout le mois), `--skip N` (ignorer les N premiers événements chronologiques), `--delay-seconds S` (simuler un flux), `--data`, `--topic`, `--bootstrap-server` (défaut `localhost:9094`).
+
+## 13. Restitution : PostgreSQL et dashboard
+
+**Charger les tableaux Spark dans PostgreSQL** (JDBC ; le pilote est téléchargé au premier lancement) :
+
+```bash
+docker exec spark-master /opt/spark/bin/spark-submit --master spark://spark-master:7077 --packages org.postgresql:postgresql:42.7.4 --conf spark.jars.ivy=/tmp/.ivy --conf spark.driver.host=spark-master --conf spark.driver.bindAddress=0.0.0.0 --conf spark.cores.max=2 /opt/app/batch/load_to_postgres.py
+```
+
+Les tableaux sont créés sous les noms `desc_<tableau>` (analyse descriptive) et `stream_<tableau>` (archive Kafka). Si `POSTGRES_PASSWORD` a été modifié dans `.env`, ajouter `-e POSTGRES_PASSWORD=...` à `docker exec`. Vérification :
+
+```bash
+docker exec postgres psql -U nyc -d nyctaxi -c "\dt"
+docker exec postgres psql -U nyc -d nyctaxi -c "SELECT * FROM desc_global_kpis;"
+```
+
+**Dashboard Streamlit** (source au choix dans la barre latérale : fichiers exportés ou PostgreSQL) :
+
+```powershell
+.\dashboard\export_spark_results.ps1
+streamlit run dashboard/app.py
+```
+
+Ouvrir http://localhost:8501. Le script d'export copie `/taxi/results/descriptive` et `/taxi/results/indicators` vers `dashboard/results/` (après avoir vidé ce dossier). Pour lire PostgreSQL, il n'y a rien à exporter : choisir « PostgreSQL » dans la barre latérale (`localhost:5433`). Après une mise à jour du `docker-compose.yml`, lancer `docker compose up -d` pour appliquer le montage du NameNode et le service PostgreSQL.
+
+## 14. Commandes de vérification
+
+```bash
+docker compose ps -a
 docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --describe --topic taxi-trips
-```
-
-### Test de communication Spark ↔ Kafka sur le cluster
-
-Après avoir publié des messages avec le Producer, exécuter ce job depuis `spark-master`. Il utilise le cluster Spark (`spark://spark-master:7077`) et lit les messages du topic depuis Kafka :
-
-```bash
-docker exec spark-master /opt/spark/bin/spark-submit --master spark://spark-master:7077 --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.3 --conf spark.jars.ivy=/tmp/.ivy /opt/app/scripts/spark_kafka_test.py
-```
-
-Le résultat doit afficher le nombre de messages lus et un aperçu des valeurs JSON. Ce test prouve la connectivité Spark-Kafka ; il ne remplace pas le test Structured Streaming vers HDFS.
-
-### Consommation Kafka avec le client console
-
-```bash
-docker exec -it kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kafka:9092 --topic taxi-trips --from-beginning
-```
-
-### Fichiers HDFS
-
-```bash
-docker exec hdfs-namenode hdfs dfs -ls -R /taxi/raw
-docker exec hdfs-namenode hdfs dfs -ls -R /taxi/stream/raw
-docker exec hdfs-namenode hdfs dfs -ls -R /taxi/stream/checkpoint
-```
-
-### Réplication et santé HDFS
-
-```bash
-docker exec hdfs-namenode hdfs fsck /taxi/raw -files -blocks -locations
+docker exec -it kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kafka:9092 --topic taxi-trips --from-beginning --max-messages 5
+docker exec hdfs-namenode hdfs dfs -ls -R /taxi/results
 docker exec hdfs-namenode hdfs fsck /taxi/stream/raw -files -blocks -locations
 ```
 
-Vérifier dans les sorties que les fichiers ont `replication=2`, `Live_repl=2`, `Status: HEALTHY`, et qu'il n'y a pas de blocs sous-répliqués. La sortie dépend des données effectivement écrites et de l'état du cluster.
+Vérifier que les fichiers ont `replication=2`, `Live_repl=2`, `Status: HEALTHY` et aucun bloc sous-répliqué.
 
-### Application Spark
+## 15. Reste à réaliser
 
+- Exécuter et valider toute la chaîne sur le cluster, puis ajouter les captures et interpréter les résultats réels.
+- Semaines suivantes : modèle ML (baseline, 3 techniques, tuning d'une seule), inférence en streaming sur Kafka, écriture des prédictions en base, vérification de la reprise après arrêt.
+- Rapport (20 pages maximum) avec le tableau des contributions, et vidéo de 10 minutes.
 
+## 16. Captures
 
-## 13. Captures 
+Les captures déjà disponibles sont dans `docs/captures/`. À ajouter après les tests : historique complet (compte Kafka et HDFS), `fsck`, sortie de `descriptive_analysis.py`, tables PostgreSQL, dashboard.
 
-
-
-1. `01_docker_compose_ps.png` — état des services Docker.
-2. `02_spark_workers_application.png` — deux Workers et application streaming active.
-3. `03_spark_kafka_test.png` — résultat du job Spark qui lit Kafka sur le cluster.
-4. `04_hdfs_datanodes.png` — deux DataNodes dans NameNode UI.
-5. `05_hdfs_fsck.png` — réplication 2 et état HEALTHY.
-6. `06_kafka_consumer.png` — événements reçus.
-7. `07_hdfs_taxi_raw.png` — fichiers batch.
-8. `08_hdfs_taxi_stream_raw.png` — fichiers Parquet streaming.
-
-
-
-
-
-## 14. Membres du groupe
+## 17. Membres du groupe
 
 - EL BAZ HIND
 - JDANI FATIMA ZAHRA
 - QASSABA OUMAYMA
 - BOUHAMIDI MOSTAFA
 
-
-
-## 15. Dépôt GitHub
+## 18. Dépôt GitHub
 
 https://github.com/Hind-create/NYC_Taxi_BigData
+
+**Statut de validation :** le code est présent et testé localement sur des données synthétiques, mais les traitements ne doivent être déclarés validés qu'après leur exécution sur le cluster avec le vrai dataset et l'ajout de captures.
